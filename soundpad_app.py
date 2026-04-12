@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -23,6 +24,7 @@ CONFIG_DIR = Path.home() / ".config" / "arch-soundpad"
 CONFIG_FILE = CONFIG_DIR / "clips.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 BACKUP_DIR = CONFIG_DIR / "backups"
+PREVIEW_DIR = CONFIG_DIR / "preview"
 SINK_NAME = "soundpad_sink"
 SOURCE_NAME = "soundpad_mic"
 
@@ -383,10 +385,16 @@ class SoundpadApp(tk.Tk):
         self.global_hotkeys_enabled = tk.BooleanVar(value=True)
         self.push_to_talk_enabled = tk.BooleanVar(value=False)
         self.ptt_hotkey = tk.StringVar(value="Ctrl+Alt+M")
+        self.playback_backend = tk.StringVar(value="ffmpeg")
+        self.startup_profile = tk.StringVar(value="")
+        self.backup_retention = tk.IntVar(value=50)
+        self.mute_speakers_on_startup = tk.BooleanVar(value=True)
         self.global_hotkeys_active = False
         self.global_hotkeys = GlobalHotkeyManager(self._on_global_hotkey)
         self.last_hotkey_conflicts = []
         self.ptt_pressed = False
+        self._wave_image = None
+        self._drag_start_index = None
 
         self.status_text = tk.StringVar(value="Initializing...")
         self.volume = tk.IntVar(value=100)
@@ -396,6 +404,11 @@ class SoundpadApp(tk.Tk):
 
         self._load_settings()
         self._load_profiles()
+        preferred = self.startup_profile.get().strip()
+        if preferred and preferred in self.profiles:
+            self.active_profile_name = preferred
+            self.current_profile_name.set(preferred)
+            self.clips = self.profiles[preferred]
         self._build_ui()
         self._refresh_profile_selector()
         self._refresh_listbox()
@@ -477,6 +490,9 @@ class SoundpadApp(tk.Tk):
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.listbox.bind("<<ListboxSelect>>", self._on_select)
         self.listbox.bind("<Double-1>", lambda _e: self.play_selected())
+        self.listbox.bind("<ButtonPress-1>", self._on_listbox_drag_start)
+        self.listbox.bind("<B1-Motion>", self._on_listbox_drag_move)
+        self.listbox.bind("<ButtonRelease-1>", self._on_listbox_drag_end)
 
         scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.listbox.yview)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
@@ -489,6 +505,7 @@ class SoundpadApp(tk.Tk):
         ttk.Button(btn_frame, text="Remove", command=self.remove_selected).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(btn_frame, text="Play", command=self.play_selected).pack(side=tk.LEFT, padx=(20, 0))
         ttk.Button(btn_frame, text="Stop", command=self.stop_playback).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(btn_frame, text="Edit Clip", command=self.edit_selected_clip).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(btn_frame, text="Set Hotkey", command=self.set_selected_hotkey).pack(side=tk.LEFT, padx=(20, 0))
         ttk.Button(btn_frame, text="Clear Hotkey", command=self.clear_selected_hotkey).pack(side=tk.LEFT, padx=(8, 0))
 
@@ -523,7 +540,8 @@ class SoundpadApp(tk.Tk):
         ttk.Label(right_panel, text="Profiles", font=("DejaVu Sans", 11)).pack(anchor="w", pady=(16, 4))
         ttk.Button(right_panel, text="Export Profiles", command=self.export_profiles).pack(anchor="w", fill=tk.X)
         ttk.Button(right_panel, text="Import Profiles", command=self.import_profiles).pack(anchor="w", fill=tk.X, pady=(6, 0))
-        ttk.Button(right_panel, text="Restore Backup", command=self.restore_backup).pack(anchor="w", fill=tk.X, pady=(6, 0))
+        ttk.Button(right_panel, text="Restore Manager", command=self.open_restore_manager).pack(anchor="w", fill=tk.X, pady=(6, 0))
+        ttk.Button(right_panel, text="Settings", command=self.open_settings_dialog).pack(anchor="w", fill=tk.X, pady=(6, 0))
         ttk.Button(right_panel, text="Diagnostics", command=self.show_diagnostics).pack(anchor="w", fill=tk.X, pady=(6, 0))
 
         info = (
@@ -665,12 +683,22 @@ class SoundpadApp(tk.Tk):
 
         ok, msg = self.router.ensure_virtual_mic()
         if ok:
-            ok_mute, mute_msg = self.router.unload_monitor()
-            if not ok_mute:
-                self.status_text.set(msg)
-                messagebox.showwarning("Speaker mute default failed", mute_msg)
+            if self.mute_speakers_on_startup.get():
+                ok_mute, mute_msg = self.router.unload_monitor()
+                if not ok_mute:
+                    self.status_text.set(msg)
+                    messagebox.showwarning("Speaker mute default failed", mute_msg)
+                else:
+                    self.status_text.set(f"{msg} | Speakers muted by default")
             else:
-                self.status_text.set(f"{msg} | Speakers muted by default")
+                ok_monitor, monitor_msg = self.router.ensure_local_monitor()
+                if ok_monitor:
+                    self.status_text.set(f"{msg} | {monitor_msg}")
+                else:
+                    self.status_text.set(msg)
+                    messagebox.showwarning("Speaker monitor warning", monitor_msg)
+                self.speakers_muted = False
+                self.speakers_mute_button.configure(text="Mute Speakers")
         else:
             self.status_text.set("Audio setup failed")
             messagebox.showerror("Audio setup failed", msg)
@@ -701,6 +729,18 @@ class SoundpadApp(tk.Tk):
             ptt_hotkey = str(data.get("ptt_hotkey", "")).strip()
             if ptt_hotkey:
                 self.ptt_hotkey.set(ptt_hotkey)
+            backend = str(data.get("playback_backend", "")).strip()
+            if backend:
+                self.playback_backend.set(backend)
+            startup_profile = str(data.get("startup_profile", "")).strip()
+            if startup_profile:
+                self.startup_profile.set(startup_profile)
+            retention = data.get("backup_retention")
+            if isinstance(retention, int) and retention > 0:
+                self.backup_retention.set(retention)
+            mute_start = data.get("mute_speakers_on_startup")
+            if isinstance(mute_start, bool):
+                self.mute_speakers_on_startup.set(mute_start)
 
     def _save_settings(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -708,6 +748,10 @@ class SoundpadApp(tk.Tk):
             "input_source": self.selected_input_source.get().strip(),
             "push_to_talk_enabled": bool(self.push_to_talk_enabled.get()),
             "ptt_hotkey": self.ptt_hotkey.get().strip(),
+            "playback_backend": self.playback_backend.get().strip(),
+            "startup_profile": self.startup_profile.get().strip(),
+            "backup_retention": int(self.backup_retention.get()),
+            "mute_speakers_on_startup": bool(self.mute_speakers_on_startup.get()),
         }
         SETTINGS_FILE.write_text(json.dumps(data, indent=2))
 
@@ -720,7 +764,21 @@ class SoundpadApp(tk.Tk):
             return None
         label = str(clip.get("label", "")).strip() or Path(path).stem
         hotkey = str(clip.get("hotkey", "")).strip()
-        return {"label": label, "path": path, "hotkey": hotkey}
+        trim_start = float(clip.get("trim_start", 0.0) or 0.0)
+        trim_end = float(clip.get("trim_end", 0.0) or 0.0)
+        volume_pct = float(clip.get("volume_pct", 100.0) or 100.0)
+        fade_in_ms = int(clip.get("fade_in_ms", 0) or 0)
+        fade_out_ms = int(clip.get("fade_out_ms", 0) or 0)
+        return {
+            "label": label,
+            "path": path,
+            "hotkey": hotkey,
+            "trim_start": max(0.0, trim_start),
+            "trim_end": max(0.0, trim_end),
+            "volume_pct": max(0.0, min(300.0, volume_pct)),
+            "fade_in_ms": max(0, fade_in_ms),
+            "fade_out_ms": max(0, fade_out_ms),
+        }
 
     @staticmethod
     def _parse_profiles_payload(data):
@@ -798,7 +856,7 @@ class SoundpadApp(tk.Tk):
         backup_path.write_text(json.dumps(data, indent=2))
 
         backups = sorted(BACKUP_DIR.glob("profiles-*.json"))
-        max_backups = 50
+        max_backups = max(1, int(self.backup_retention.get()))
         for old in backups[:-max_backups]:
             try:
                 old.unlink()
@@ -995,6 +1053,89 @@ class SoundpadApp(tk.Tk):
         self._bind_hotkeys()
         self.status_text.set(f"Restored backup: {Path(in_path).name}")
 
+    def open_restore_manager(self):
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        backups = sorted(BACKUP_DIR.glob("profiles-*.json"), reverse=True)
+        if not backups:
+            messagebox.showinfo("Restore Manager", "No backups found.")
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title("Restore Manager")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.geometry("780x420")
+
+        root = ttk.Frame(dialog, padding=10)
+        root.pack(fill=tk.BOTH, expand=True)
+
+        listbox = tk.Listbox(root, font=("DejaVu Sans Mono", 10))
+        listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll = ttk.Scrollbar(root, orient=tk.VERTICAL, command=listbox.yview)
+        scroll.pack(side=tk.LEFT, fill=tk.Y)
+        listbox.configure(yscrollcommand=scroll.set)
+
+        details_var = tk.StringVar(value="Select a backup to see details.")
+        details = ttk.Label(root, textvariable=details_var, justify=tk.LEFT, anchor="nw")
+        details.pack(side=tk.RIGHT, fill=tk.BOTH, padx=(10, 0))
+
+        summaries = []
+        for path in backups:
+            try:
+                payload = json.loads(path.read_text())
+                profiles, current = self._parse_profiles_payload(payload)
+                clip_count = sum(len(v) for v in profiles.values())
+                text = f"{path.name} | profiles={len(profiles)} clips={clip_count} current={current}"
+                summaries.append((path, text, profiles, current, clip_count))
+                listbox.insert(tk.END, text)
+            except Exception:
+                text = f"{path.name} | invalid"
+                summaries.append((path, text, None, None, 0))
+                listbox.insert(tk.END, text)
+
+        def on_select(_event=None):
+            sel = listbox.curselection()
+            if not sel:
+                return
+            path, _, profiles, current, clip_count = summaries[sel[0]]
+            if profiles is None:
+                details_var.set(f"File: {path}\nStatus: invalid JSON")
+                return
+            names = ", ".join(sorted(profiles.keys()))
+            details_var.set(
+                f"File: {path}\nProfiles: {len(profiles)}\nTotal clips: {clip_count}\nCurrent: {current}\n\nNames:\n{names}"
+            )
+
+        def do_restore():
+            sel = listbox.curselection()
+            if not sel:
+                return
+            path, _, profiles, current, _ = summaries[sel[0]]
+            if profiles is None:
+                messagebox.showerror("Restore failed", "Selected backup is invalid.", parent=dialog)
+                return
+            self.stop_playback()
+            self.profiles = profiles
+            self.active_profile_name = current
+            self.current_profile_name.set(self.active_profile_name)
+            self.clips = self.profiles[self.active_profile_name]
+            self.selected_index = None
+            self._save_profiles()
+            self._refresh_profile_selector()
+            self._refresh_listbox()
+            self._bind_hotkeys()
+            self.status_text.set(f"Restored backup: {path.name}")
+            dialog.destroy()
+
+        listbox.bind("<<ListboxSelect>>", on_select)
+        listbox.selection_set(0)
+        on_select()
+
+        row = ttk.Frame(dialog, padding=(10, 0, 10, 10))
+        row.pack(fill=tk.X)
+        ttk.Button(row, text="Restore Selected", command=do_restore).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Close", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+
     def _refresh_listbox(self):
         self.listbox.delete(0, tk.END)
         for idx, clip in enumerate(self.clips, start=1):
@@ -1006,6 +1147,32 @@ class SoundpadApp(tk.Tk):
     def _on_select(self, _event):
         sel = self.listbox.curselection()
         self.selected_index = sel[0] if sel else None
+
+    def _on_listbox_drag_start(self, event):
+        idx = self.listbox.nearest(event.y)
+        if 0 <= idx < len(self.clips):
+            self._drag_start_index = idx
+
+    def _on_listbox_drag_move(self, event):
+        if self._drag_start_index is None:
+            return
+        target = self.listbox.nearest(event.y)
+        if target == self._drag_start_index or target < 0 or target >= len(self.clips):
+            return
+        item = self.clips.pop(self._drag_start_index)
+        self.clips.insert(target, item)
+        self._drag_start_index = target
+        self._refresh_listbox()
+        self.listbox.selection_set(target)
+        self.selected_index = target
+
+    def _on_listbox_drag_end(self, _event):
+        if self._drag_start_index is None:
+            return
+        self._drag_start_index = None
+        self._save_clips()
+        self._bind_hotkeys()
+        self.status_text.set("Clip order updated")
 
     def add_clips(self):
         file_paths = filedialog.askopenfilenames(
@@ -1021,12 +1188,120 @@ class SoundpadApp(tk.Tk):
         for path in file_paths:
             p = str(Path(path).expanduser())
             label = Path(p).stem
-            self.clips.append({"label": label, "path": p, "hotkey": ""})
+            self.clips.append(
+                {
+                    "label": label,
+                    "path": p,
+                    "hotkey": "",
+                    "trim_start": 0.0,
+                    "trim_end": 0.0,
+                    "volume_pct": 100.0,
+                    "fade_in_ms": 0,
+                    "fade_out_ms": 0,
+                }
+            )
 
         self._save_clips()
         self._refresh_listbox()
         self._bind_hotkeys()
         self.status_text.set(f"Added {len(file_paths)} clip(s)")
+
+    def _generate_waveform_preview(self, clip_path):
+        PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+        out = PREVIEW_DIR / "waveform.png"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            clip_path,
+            "-filter_complex",
+            "aformat=channel_layouts=mono,showwavespic=s=640x120:colors=0x33AAFF",
+            "-frames:v",
+            "1",
+            str(out),
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            return None
+        return out
+
+    def edit_selected_clip(self):
+        if self.selected_index is None:
+            sel = self.listbox.curselection()
+            if not sel:
+                return
+            self.selected_index = sel[0]
+        if self.selected_index < 0 or self.selected_index >= len(self.clips):
+            return
+        clip = self.clips[self.selected_index]
+
+        dialog = tk.Toplevel(self)
+        dialog.title("Edit Clip")
+        dialog.transient(self)
+        dialog.grab_set()
+
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(body, text=f"Clip: {clip.get('label', Path(clip['path']).stem)}").pack(anchor="w")
+        ttk.Label(body, text=clip["path"], foreground="#666").pack(anchor="w", pady=(0, 8))
+
+        preview_path = self._generate_waveform_preview(clip["path"])
+        if preview_path and preview_path.exists():
+            try:
+                self._wave_image = tk.PhotoImage(file=str(preview_path))
+                ttk.Label(body, image=self._wave_image).pack(anchor="w", pady=(0, 8))
+            except Exception:
+                ttk.Label(body, text="Waveform preview unavailable").pack(anchor="w", pady=(0, 8))
+        else:
+            ttk.Label(body, text="Waveform preview unavailable").pack(anchor="w", pady=(0, 8))
+
+        trim_start = tk.DoubleVar(value=float(clip.get("trim_start", 0.0) or 0.0))
+        trim_end = tk.DoubleVar(value=float(clip.get("trim_end", 0.0) or 0.0))
+        volume_pct = tk.DoubleVar(value=float(clip.get("volume_pct", 100.0) or 100.0))
+        fade_in_ms = tk.IntVar(value=int(clip.get("fade_in_ms", 0) or 0))
+        fade_out_ms = tk.IntVar(value=int(clip.get("fade_out_ms", 0) or 0))
+
+        grid = ttk.Frame(body)
+        grid.pack(fill=tk.X)
+        labels = [
+            ("Trim start (sec)", trim_start),
+            ("Trim end (sec, 0=no end trim)", trim_end),
+            ("Volume % (0-300)", volume_pct),
+            ("Fade-in ms", fade_in_ms),
+            ("Fade-out ms", fade_out_ms),
+        ]
+        for row, (text, var) in enumerate(labels):
+            ttk.Label(grid, text=text).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Entry(grid, textvariable=var, width=16).grid(row=row, column=1, sticky="w", padx=(8, 0), pady=2)
+
+        def save():
+            try:
+                ts = max(0.0, float(trim_start.get()))
+                te = max(0.0, float(trim_end.get()))
+                vp = max(0.0, min(300.0, float(volume_pct.get())))
+                fi = max(0, int(fade_in_ms.get()))
+                fo = max(0, int(fade_out_ms.get()))
+            except Exception:
+                messagebox.showerror("Invalid values", "Please enter valid numbers.", parent=dialog)
+                return
+            if te > 0 and te <= ts:
+                messagebox.showerror("Invalid trim", "Trim end must be greater than trim start.", parent=dialog)
+                return
+            clip["trim_start"] = ts
+            clip["trim_end"] = te
+            clip["volume_pct"] = vp
+            clip["fade_in_ms"] = fi
+            clip["fade_out_ms"] = fo
+            self._save_clips()
+            self._refresh_listbox()
+            self.status_text.set("Clip settings updated")
+            dialog.destroy()
+
+        row = ttk.Frame(body)
+        row.pack(fill=tk.X, pady=(10, 0))
+        ttk.Button(row, text="Save", command=save).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Cancel", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 8))
 
     def remove_selected(self):
         if self.selected_index is None:
@@ -1048,6 +1323,62 @@ class SoundpadApp(tk.Tk):
         self.selected_index = index
         self.play_selected()
 
+    def _clip_duration(self, clip_path):
+        cmd = [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            clip_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            return None
+        try:
+            return float(result.stdout.strip())
+        except Exception:
+            return None
+
+    def _build_audio_filters(self, clip, looping):
+        filters = []
+        trim_start = float(clip.get("trim_start", 0.0) or 0.0)
+        trim_end = float(clip.get("trim_end", 0.0) or 0.0)
+        if trim_start > 0 or trim_end > 0:
+            if trim_end > trim_start > 0:
+                filters.append(f"atrim=start={trim_start}:end={trim_end}")
+            elif trim_start > 0:
+                filters.append(f"atrim=start={trim_start}")
+            elif trim_end > 0:
+                filters.append(f"atrim=end={trim_end}")
+            filters.append("asetpts=PTS-STARTPTS")
+
+        per_clip_volume = max(0.0, min(3.0, float(clip.get("volume_pct", 100.0) or 100.0) / 100.0))
+        global_volume = max(0.0, min(2.0, float(self.volume.get()) / 100.0))
+        filters.append(f"volume={per_clip_volume * global_volume:.3f}")
+
+        fade_in_ms = int(clip.get("fade_in_ms", 0) or 0)
+        if fade_in_ms > 0:
+            filters.append(f"afade=t=in:st=0:d={fade_in_ms / 1000.0:.3f}")
+
+        fade_out_ms = int(clip.get("fade_out_ms", 0) or 0)
+        if fade_out_ms > 0 and not looping:
+            duration = self._clip_duration(clip["path"])
+            if duration:
+                if trim_start > 0:
+                    duration = max(0.0, duration - trim_start)
+                if trim_end > trim_start > 0:
+                    duration = max(0.0, trim_end - trim_start)
+                elif trim_end > 0:
+                    duration = max(0.0, trim_end)
+                fade_d = fade_out_ms / 1000.0
+                fade_st = max(0.0, duration - fade_d)
+                filters.append(f"afade=t=out:st={fade_st:.3f}:d={fade_d:.3f}")
+
+        return ",".join(filters)
+
     def play_selected(self):
         if self.selected_index is None:
             sel = self.listbox.curselection()
@@ -1063,39 +1394,64 @@ class SoundpadApp(tk.Tk):
             messagebox.showerror("File not found", clip_path)
             return
 
-        if not shutil.which("ffmpeg"):
-            self.status_text.set("Error: ffmpeg not found")
-            messagebox.showerror("Missing dependency", "Install ffmpeg")
-            return
-
         self.stop_playback()
+        looping = bool(self.loop_enabled.get())
+        afilter = self._build_audio_filters(clip, looping)
+        trim_start = float(clip.get("trim_start", 0.0) or 0.0)
+        trim_end = float(clip.get("trim_end", 0.0) or 0.0)
+        backend = self.playback_backend.get().strip().lower() or "ffmpeg"
 
-        volume = max(0, min(200, int(self.volume.get())))
-        vol_filter = f"volume={volume / 100:.2f}"
-
-        cmd = [
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-        ]
-        if self.loop_enabled.get():
-            cmd.extend(["-stream_loop", "-1"])
-        cmd.extend(
-            [
-                "-i",
-                clip_path,
-                "-filter:a",
-                vol_filter,
-                "-f",
-                "pulse",
-                "-device",
-                SINK_NAME,
-                "out",
+        if backend == "mpv":
+            if not shutil.which("mpv"):
+                self.status_text.set("Error: mpv not found")
+                messagebox.showerror("Missing dependency", "Install mpv or switch backend to ffmpeg.")
+                return
+            cmd = [
+                "mpv",
+                "--no-video",
+                "--really-quiet",
+                "--ao=pulse",
+                f"--audio-device=pulse/{SINK_NAME}",
             ]
-        )
+            if looping:
+                cmd.append("--loop-file=inf")
+            if trim_start > 0:
+                cmd.append(f"--start={trim_start}")
+            if trim_end > 0:
+                cmd.append(f"--end={trim_end}")
+            if afilter:
+                cmd.append(f"--af=lavfi=[{afilter}]")
+            cmd.append(clip_path)
+        elif backend == "pw-play":
+            if not shutil.which("pw-play"):
+                self.status_text.set("Error: pw-play not found")
+                messagebox.showerror("Missing dependency", "Install pipewire-audio tools or switch backend to ffmpeg.")
+                return
+            if looping or trim_start > 0 or trim_end > 0:
+                messagebox.showwarning("pw-play limitation", "Loop/trim not supported in pw-play backend. Falling back to ffmpeg.")
+                backend = "ffmpeg"
+
+        if backend == "ffmpeg":
+            if not shutil.which("ffmpeg"):
+                self.status_text.set("Error: ffmpeg not found")
+                messagebox.showerror("Missing dependency", "Install ffmpeg")
+                return
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+            ]
+            if looping:
+                cmd.extend(["-stream_loop", "-1"])
+            cmd.extend(["-i", clip_path])
+            if afilter:
+                cmd.extend(["-filter:a", afilter])
+            cmd.extend(["-f", "pulse", "-device", SINK_NAME, "out"])
+        elif backend == "pw-play":
+            cmd = ["pw-play", "--target", SINK_NAME, clip_path]
 
         try:
             self.player_process = subprocess.Popen(
@@ -1205,6 +1561,62 @@ class SoundpadApp(tk.Tk):
         chunks = mods + [f"Key-{key_name}"]
         return "<" + "-".join(chunks) + ">"
 
+    def _hotkey_conflict_text(self, hotkey_text, selected_index):
+        typed = hotkey_text.strip()
+        if not typed:
+            return ""
+        if not self._hotkey_to_tk_sequence(typed):
+            return "Invalid format"
+        if typed.lower() == "alt+\\":
+            return "Reserved by stop hotkey"
+        if typed.lower() == self.ptt_hotkey.get().strip().lower():
+            return "Conflicts with push-to-talk key"
+        for idx, other in enumerate(self.clips):
+            if idx == selected_index:
+                continue
+            if other.get("hotkey", "").strip().lower() == typed.lower():
+                return f"Already used by clip #{idx + 1}"
+        return "OK"
+
+    def _prompt_hotkey(self, initial_value, selected_index):
+        dialog = tk.Toplevel(self)
+        dialog.title("Set clip hotkey")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+
+        ttk.Label(dialog, text="Enter key bind (Alt+1, Ctrl+F, Super+1)").pack(anchor="w", padx=12, pady=(12, 6))
+        value_var = tk.StringVar(value=initial_value)
+        status_var = tk.StringVar(value="")
+        entry = ttk.Entry(dialog, textvariable=value_var, width=32)
+        entry.pack(fill=tk.X, padx=12)
+        result = {"value": None}
+
+        def refresh_status(*_args):
+            status = self._hotkey_conflict_text(value_var.get(), selected_index)
+            status_var.set(status if status else "Cleared")
+
+        def save_and_close():
+            typed = value_var.get().strip()
+            status = self._hotkey_conflict_text(typed, selected_index)
+            if typed and status != "OK":
+                messagebox.showerror("Invalid hotkey", status, parent=dialog)
+                return
+            result["value"] = typed
+            dialog.destroy()
+
+        ttk.Label(dialog, textvariable=status_var, foreground="#444").pack(anchor="w", padx=12, pady=(6, 8))
+        row = ttk.Frame(dialog)
+        row.pack(fill=tk.X, padx=12, pady=(0, 12))
+        ttk.Button(row, text="Save", command=save_and_close).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Cancel", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+
+        value_var.trace_add("write", refresh_status)
+        refresh_status()
+        entry.focus_set()
+        dialog.wait_window()
+        return result["value"]
+
     def set_selected_hotkey(self):
         if self.selected_index is None:
             sel = self.listbox.curselection()
@@ -1215,24 +1627,13 @@ class SoundpadApp(tk.Tk):
 
         clip = self.clips[self.selected_index]
         current = clip.get("hotkey", "")
-        typed = simpledialog.askstring(
-            "Set clip hotkey",
-            "Enter key bind (examples: Alt+1, Ctrl+F, Shift+Alt+3)\nLeave empty to clear.",
-            initialvalue=current,
-            parent=self,
-        )
+        typed = self._prompt_hotkey(current, self.selected_index)
         if typed is None:
             return
         typed = typed.strip()
         if typed:
-            sequence = self._hotkey_to_tk_sequence(typed)
-            if not sequence:
-                messagebox.showerror("Invalid hotkey", "Use formats like Alt+1, Ctrl+F, Super+1, Ctrl+Alt+1.")
-                return
             for idx, other in enumerate(self.clips):
-                if idx == self.selected_index:
-                    continue
-                if other.get("hotkey", "").strip().lower() == typed.lower():
+                if idx != self.selected_index and other.get("hotkey", "").strip().lower() == typed.lower():
                     other["hotkey"] = ""
                     break
         clip["hotkey"] = typed
@@ -1346,6 +1747,53 @@ class SoundpadApp(tk.Tk):
         self._register_global_hotkeys()
         self.status_text.set("PTT hotkey updated")
 
+    def open_settings_dialog(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Settings")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.resizable(False, False)
+
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        backend_var = tk.StringVar(value=self.playback_backend.get())
+        profile_var = tk.StringVar(value=self.startup_profile.get() or self.active_profile_name)
+        retention_var = tk.IntVar(value=int(self.backup_retention.get()))
+        mute_var = tk.BooleanVar(value=bool(self.mute_speakers_on_startup.get()))
+
+        ttk.Label(frame, text="Playback backend").grid(row=0, column=0, sticky="w", pady=4)
+        backend_combo = ttk.Combobox(frame, textvariable=backend_var, state="readonly", values=["ffmpeg", "mpv", "pw-play"])
+        backend_combo.grid(row=0, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        ttk.Label(frame, text="Startup profile").grid(row=1, column=0, sticky="w", pady=4)
+        profile_combo = ttk.Combobox(frame, textvariable=profile_var, state="readonly", values=sorted(self.profiles.keys()))
+        profile_combo.grid(row=1, column=1, sticky="ew", pady=4, padx=(8, 0))
+
+        ttk.Label(frame, text="Backup retention count").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frame, textvariable=retention_var, width=10).grid(row=2, column=1, sticky="w", pady=4, padx=(8, 0))
+        ttk.Checkbutton(frame, text="Mute speakers on startup", variable=mute_var).grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
+        frame.columnconfigure(1, weight=1)
+
+        def save():
+            try:
+                retention = max(1, int(retention_var.get()))
+            except Exception:
+                messagebox.showerror("Invalid value", "Backup retention must be a number >= 1.", parent=dialog)
+                return
+            self.playback_backend.set(backend_var.get().strip() or "ffmpeg")
+            self.startup_profile.set(profile_var.get().strip())
+            self.backup_retention.set(retention)
+            self.mute_speakers_on_startup.set(bool(mute_var.get()))
+            self._save_settings()
+            self.status_text.set("Settings saved")
+            dialog.destroy()
+
+        row = ttk.Frame(frame)
+        row.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(row, text="Save", command=save).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Cancel", command=dialog.destroy).pack(side=tk.RIGHT, padx=(0, 8))
+
     def show_diagnostics(self):
         pactl_ok = shutil.which("pactl") is not None
         sinks = self.router._run(["pactl", "list", "short", "sinks"]).stdout if pactl_ok else ""
@@ -1374,6 +1822,9 @@ class SoundpadApp(tk.Tk):
             f"Push-to-talk enabled: {self.push_to_talk_enabled.get()}\n"
             f"PTT key: {self.ptt_hotkey.get()}\n"
             f"PTT pressed: {self.ptt_pressed}\n"
+            f"Playback backend: {self.playback_backend.get()}\n"
+            f"Startup profile: {self.startup_profile.get() or '(active)'}\n"
+            f"Backup retention: {self.backup_retention.get()}\n"
             f"Selected input source: {self.selected_input_source.get() or 'none'}\n"
             f"pactl available: {pactl_ok}\n"
             f"Virtual sink present ({SINK_NAME}): {sink_ok}\n"

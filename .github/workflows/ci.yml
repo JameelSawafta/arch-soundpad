@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          pacman -Sy --noconfirm --needed base-devel git python tk ffmpeg pipewire pipewire-pulse python-xlib
+      - name: Run smoke tests
+        run: |
+          chmod +x ./smoke_test.sh
+          ./smoke_test.sh
+      - name: Validate PKGBUILD (no build)
+        run: |
+          makepkg -f --nodeps --nobuild

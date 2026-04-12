@@ -1,254 +1,78 @@
 # Arch Soundpad (dwm-friendly)
 
-Simple **Soundpad-like application for Arch Linux** with a GUI.
-
-It allows you to trigger sound effects and route them through a **virtual microphone** so they can be used in **Discord, OBS, games, or voice chat applications**.
-
----
+Soundpad-like app for Arch Linux with GUI, virtual mic routing, profiles, and hotkeys.
 
 ## Features
 
-- GUI soundpad for Linux
-- Add, play, and stop sound clips
-- Virtual microphone output (`soundpad_mic`)
-- Works with Discord, OBS, games, etc.
-- Global hotkeys (X11 compatible, works with dwm)
-- Custom hotkeys per sound clip
-- Multiple profiles
-- Profile export/import via JSON
-- Automatic profile backups
-- Push-to-talk microphone routing
-- Diagnostics tool for troubleshooting
+- Play sound clips into virtual mic: `soundpad_mic`
+- Real mic + effects mixed to same virtual input
+- Per-clip hotkeys (global X11 support)
+- Clip editor: trim, per-clip volume, fade-in/out, waveform preview
+- Drag-and-drop clip reordering
+- Profiles: create/rename/delete/switch
+- Profile export/import JSON
+- Restore manager for backups
+- Push-to-talk routing with configurable key
+- Diagnostics panel
+- Settings: backend, startup profile, startup speaker mute, backup retention
+- Playback backends: `ffmpeg` (default), `mpv`, `pw-play`
 
----
-
-## How It Works
-
-The application:
-
-1. Creates a **virtual sink** called `soundpad_sink`.
-2. Creates a **virtual microphone** called `soundpad_mic`.
-3. Plays audio clips into the virtual sink.
-4. Routes the sink to the virtual microphone so other apps can use it.
-
-You simply select **`soundpad_mic`** as your microphone in Discord or other apps.
-
----
-
-# Dependencies (Arch Linux)
-
-Install dependencies:
+## Dependencies (Arch)
 
 ```bash
 sudo pacman -Syu python tk ffmpeg pipewire pipewire-pulse python-xlib
 ```
 
-If you see:
-
-```
-ImportError: libtk8.6.so
-```
-
-Your system likely has a **partial upgrade**.
-
-Fix it with:
+Optional:
 
 ```bash
-sudo pacman -Syu
+sudo pacman -S mpv
 ```
 
----
-
-# Installation
-
-Clone the repository:
+## Run
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/arch-soundpad.git
-cd arch-soundpad
-```
-
-Run the application:
-
-```bash
+cd /home/jameel-sawafta/temp/arch-soundpad
 ./run.sh
 ```
 
----
-
-# Install as Desktop Application
+## Desktop Install
 
 ```bash
+cd /home/jameel-sawafta/temp/arch-soundpad
 ./install.sh
 ```
 
-This creates:
+## Usage
 
-```
-~/.local/bin/arch-soundpad
-~/.local/share/applications/arch-soundpad.desktop
-```
+1. Add clips.
+2. Set app input in Discord/OBS/games to `soundpad_mic`.
+3. Choose mic source and connect (or use PTT mode).
+4. Play clips, assign hotkeys, manage profiles.
 
-You can then launch it from your **desktop environment launcher**.
+## Hotkeys
 
----
+- `Enter`: Play selected clip
+- `Delete`: Remove selected clip
+- `Alt+\`: Stop playback
+- Clip hotkeys: user-defined
+- Global hotkeys require X11 + `python-xlib`
 
-# Usage
+## Profiles / Backups
 
-1. Launch the app.
-2. Click **Add Clips** and choose audio files.
-3. In Discord/OBS, select input device:
+- Profiles stored in `~/.config/arch-soundpad/clips.json`
+- Settings stored in `~/.config/arch-soundpad/settings.json`
+- Backups in `~/.config/arch-soundpad/backups/`
 
-```
-soundpad_mic
-```
+## AUR
 
-4. Select your real microphone from **Mic Input Source**.
-5. Click **Connect Mic To Soundpad**.
-6. Press **Play** on a clip.
-
-Optional features:
-
-- Select a clip and click **Set Hotkey**
-- Enable **Global Hotkeys (X11)** to trigger clips while unfocused
-- Use **Profiles** to organize sound sets
-- Export or import profiles as JSON
-
----
-
-# Hotkeys
-
-Default controls:
-
-| Key | Action |
-|----|----|
-| Enter | Play selected clip |
-| Delete | Remove selected clip |
-| Alt + \\ | Stop playback |
-
-Clip hotkeys are **user configurable**.
-
-Global hotkeys work on **X11 window managers** like **dwm** when `python-xlib` is installed.
-
----
-
-# Profiles
-
-Profiles allow different soundboards.
-
-Profile actions:
-
-- Create new profile
-- Rename profile
-- Delete profile
-- Switch profiles
-
----
-
-# Profile Export / Import
-
-Profiles can be saved and shared as JSON.
-
-Export contains:
-
-```
-current_profile
-profiles
-clips
-hotkeys
-```
-
-Import modes:
-
-**Replace mode**
-
-- Replaces all existing profiles.
-
-**Merge mode**
-
-- Keeps existing profiles.
-- Adds imported ones.
-- Name conflicts automatically become:
-
-```
-profile
-profile-2
-profile-3
-```
-
----
-
-# Automatic Backups
-
-Each profile save automatically creates a backup.
-
-Backup location:
-
-```
-~/.config/arch-soundpad/backups/
-```
-
-Backups are timestamped.
-
-You can restore them using the **Restore Backup** button.
-
----
-
-# Configuration Files
-
-Clips and settings are stored in:
-
-```
-~/.config/arch-soundpad/clips.json
-```
-
----
-
-# Diagnostics Tool
-
-The **Diagnostics** button checks:
-
-- PipeWire / PulseAudio status
-- Virtual device routing
-- Hotkey system
-- Profile configuration
-
-Useful for troubleshooting.
-
----
-
-# Development
-
-Clone the repository:
-
-```bash
-git clone https://github.com/jameelsawafta/arch-soundpad.git
-cd arch-soundpad
-```
-
-Run quick test:
-
-```bash
-./smoke_test.sh
-```
-
-Headless check:
-
-```bash
-python3 soundpad_app.py --headless-check
-```
-
----
-
-# AUR Package
-
-Install from AUR:
+Install:
 
 ```bash
 yay -S arch-soundpad
 ```
 
-Manual build:
+Manual:
 
 ```bash
 git clone https://aur.archlinux.org/arch-soundpad.git
@@ -256,13 +80,19 @@ cd arch-soundpad
 makepkg -si
 ```
 
-The AUR package downloads source from **GitHub release tarballs**.
+## Local Checks
 
----
+```bash
+cd /home/jameel-sawafta/temp/arch-soundpad
+./smoke_test.sh
+```
 
-# Notes
+Headless:
 
-- Playback uses **ffmpeg**
-- Audio routing uses **PipeWire / PulseAudio**
-- Designed for **Arch Linux**
-- Global hotkeys currently support **X11 environments**
+```bash
+python3 /home/jameel-sawafta/temp/arch-soundpad/soundpad_app.py --headless-check
+```
+
+## License
+
+MIT

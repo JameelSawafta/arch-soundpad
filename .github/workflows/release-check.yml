@@ -1,0 +1,25 @@
+name: Release Check
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  pre-release-validation:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          pacman -Sy --noconfirm --needed base-devel git python tk ffmpeg pipewire pipewire-pulse python-xlib
+      - name: Run smoke tests
+        run: |
+          chmod +x ./smoke_test.sh
+          ./smoke_test.sh
+      - name: Validate package extraction
+        run: |
+          makepkg -f --nodeps --nobuild
