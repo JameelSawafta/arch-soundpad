@@ -1446,10 +1446,14 @@ class SoundpadApp(tk.Tk):
             ]
             if looping:
                 cmd.extend(["-stream_loop", "-1"])
+            else:
+                # FFmpeg can close Pulse with audio still queued. Leave only
+                # silence in the 50 ms output buffer when playback ends.
+                afilter += ",apad=pad_dur=0.15"
             cmd.extend(["-i", clip_path])
             if afilter:
                 cmd.extend(["-filter:a", afilter])
-            cmd.extend(["-f", "pulse", "-device", SINK_NAME, "out"])
+            cmd.extend(["-f", "pulse", "-buffer_duration", "50", "-device", SINK_NAME, "out"])
         elif backend == "pw-play":
             cmd = ["pw-play", "--target", SINK_NAME, clip_path]
 
