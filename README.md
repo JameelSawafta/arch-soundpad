@@ -6,6 +6,7 @@ Soundpad-like app for Arch Linux with GUI, virtual mic routing, profiles, and ho
 
 - Play sound clips into virtual mic: `soundpad_mic`
 - Real mic + effects mixed to same virtual input
+- Use **Unmute Speakers** to hear clips locally without hearing your own microphone.
 - Per-clip hotkeys (global X11 support)
 - Clip editor: trim, per-clip volume, fade-in/out, waveform preview
 - Drag-and-drop clip reordering

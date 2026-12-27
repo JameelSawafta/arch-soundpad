@@ -25,6 +25,7 @@ CONFIG_FILE = CONFIG_DIR / "clips.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 BACKUP_DIR = CONFIG_DIR / "backups"
 PREVIEW_DIR = CONFIG_DIR / "preview"
+CLIP_SINK = "soundpad_clips"
 SINK_NAME = "soundpad_sink"
 SOURCE_NAME = "soundpad_mic"
 
@@ -200,15 +201,13 @@ class GlobalHotkeyManager:
 
 class AudioRouter:
     def __init__(self):
-        self.sink_module_id = None
         self.source_module_id = None
-        self.monitor_module_id = None
         self.mic_loop_module_id = None
 
     def _run(self, cmd):
         return subprocess.run(cmd, capture_output=True, text=True)
 
-    def _module_id_by_name(self, module_name, arg_token=None):
+    def _module_id_by_name(self, module_name, *required, exclude=()):
         result = self._run(["pactl", "list", "short", "modules"])
         if result.returncode != 0:
             return None
@@ -220,26 +219,35 @@ class AudioRouter:
             mod_id, mod_name, mod_args = parts[0], parts[1], parts[2]
             if mod_name != module_name:
                 continue
-            if arg_token is None:
-                return mod_id
-            if arg_token in mod_args:
+            args = set(mod_args.split())
+            if args.issuperset(required) and args.isdisjoint(exclude):
                 return mod_id
         return None
 
     def ensure_virtual_mic(self):
-        self.sink_module_id = self._module_id_by_name("module-null-sink", f"sink_name={SINK_NAME}")
-        if not self.sink_module_id:
-            sink_cmd = [
-                "pactl",
-                "load-module",
-                "module-null-sink",
-                f"sink_name={SINK_NAME}",
-                "sink_properties=device.description=SoundpadSink",
-            ]
-            sink_result = self._run(sink_cmd)
-            if sink_result.returncode != 0:
-                return False, sink_result.stderr.strip() or sink_result.stdout.strip()
-            self.sink_module_id = sink_result.stdout.strip()
+        # Older versions left the full mix connected to speakers on exit.
+        legacy = self._module_id_by_name(
+            "module-loopback", f"source={SINK_NAME}.monitor", "sink=@DEFAULT_SINK@", "latency_msec=30"
+        )
+        if legacy:
+            result = self._run(["pactl", "unload-module", legacy])
+            if result.returncode != 0:
+                return False, result.stderr.strip() or result.stdout.strip()
+
+        for name, description in [(SINK_NAME, "SoundpadSink"), (CLIP_SINK, "SoundpadClips")]:
+            if self._module_id_by_name("module-null-sink", f"sink_name={name}"):
+                continue
+            result = self._run([
+                "pactl", "load-module", "module-null-sink",
+                f"sink_name={name}", f"sink_properties=device.description={description}",
+            ])
+            if result.returncode != 0:
+                return False, result.stderr.strip() or result.stdout.strip()
+
+        # Split clips before the physical mic joins the virtual mic mix.
+        ok, msg = self._ensure_clip_route(SINK_NAME)
+        if not ok:
+            return False, msg
 
         self.source_module_id = self._module_id_by_name("module-remap-source", f"source_name={SOURCE_NAME}")
         if not self.source_module_id:
@@ -258,32 +266,30 @@ class AudioRouter:
 
         return True, f"Ready: sink={SINK_NAME}, mic={SOURCE_NAME}"
 
-    def ensure_local_monitor(self):
-        self.monitor_module_id = self._module_id_by_name("module-loopback", f"source={SINK_NAME}.monitor")
-        if self.monitor_module_id:
-            return True, "Local monitor ready"
+    def _clip_route_id(self, sink):
+        return self._module_id_by_name("module-loopback", f"source={CLIP_SINK}.monitor", f"sink={sink}")
 
-        monitor_cmd = [
-            "pactl",
-            "load-module",
-            "module-loopback",
-            f"source={SINK_NAME}.monitor",
-            "sink=@DEFAULT_SINK@",
-            "latency_msec=30",
-        ]
-        monitor_result = self._run(monitor_cmd)
-        if monitor_result.returncode != 0:
-            return False, monitor_result.stderr.strip() or monitor_result.stdout.strip()
-        self.monitor_module_id = monitor_result.stdout.strip()
-        return True, "Local monitor enabled"
+    def _ensure_clip_route(self, sink):
+        if not self._clip_route_id(sink):
+            result = self._run([
+                "pactl", "load-module", "module-loopback",
+                f"source={CLIP_SINK}.monitor", f"sink={sink}", "latency_msec=30",
+            ])
+            if result.returncode != 0:
+                return False, result.stderr.strip() or result.stdout.strip()
+        return True, "Clip route ready"
+
+    def ensure_local_monitor(self):
+        ok, msg = self._ensure_clip_route("@DEFAULT_SINK@")
+        return ok, "Local monitor enabled" if ok else msg
 
     def unload_monitor(self):
-        if not self.monitor_module_id:
+        monitor = self._clip_route_id("@DEFAULT_SINK@")
+        if not monitor:
             return True, "Speaker monitor already disabled"
-        unload_result = self._run(["pactl", "unload-module", str(self.monitor_module_id)])
-        if unload_result.returncode != 0:
-            return False, unload_result.stderr.strip() or unload_result.stdout.strip()
-        self.monitor_module_id = None
+        result = self._run(["pactl", "unload-module", monitor])
+        if result.returncode != 0:
+            return False, result.stderr.strip() or result.stdout.strip()
         return True, "Speaker monitor muted"
 
     def set_mic_mute(self, muted):
@@ -318,19 +324,10 @@ class AudioRouter:
         return ""
 
     def _find_mic_loop_module(self):
-        result = self._run(["pactl", "list", "short", "modules"])
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            mod_id, mod_name, mod_args = parts[0], parts[1], parts[2]
-            if mod_name != "module-loopback":
-                continue
-            if f"sink={SINK_NAME}" in mod_args and "source=soundpad_sink.monitor" not in mod_args:
-                return mod_id
-        return None
+        return self._module_id_by_name(
+            "module-loopback", f"sink={SINK_NAME}",
+            exclude=(f"source={CLIP_SINK}.monitor", f"source={SINK_NAME}.monitor"),
+        )
 
     def connect_input_source_to_soundpad(self, source_name):
         current = self._find_mic_loop_module()
@@ -693,12 +690,12 @@ class SoundpadApp(tk.Tk):
             else:
                 ok_monitor, monitor_msg = self.router.ensure_local_monitor()
                 if ok_monitor:
+                    self.speakers_muted = False
+                    self.speakers_mute_button.configure(text="Mute Speakers")
                     self.status_text.set(f"{msg} | {monitor_msg}")
                 else:
                     self.status_text.set(msg)
                     messagebox.showwarning("Speaker monitor warning", monitor_msg)
-                self.speakers_muted = False
-                self.speakers_mute_button.configure(text="Mute Speakers")
         else:
             self.status_text.set("Audio setup failed")
             messagebox.showerror("Audio setup failed", msg)
@@ -1411,7 +1408,7 @@ class SoundpadApp(tk.Tk):
                 "--no-video",
                 "--really-quiet",
                 "--ao=pulse",
-                f"--audio-device=pulse/{SINK_NAME}",
+                f"--audio-device=pulse/{CLIP_SINK}",
             ]
             if looping:
                 cmd.append("--loop-file=inf")
@@ -1446,12 +1443,16 @@ class SoundpadApp(tk.Tk):
             ]
             if looping:
                 cmd.extend(["-stream_loop", "-1"])
+            else:
+                # FFmpeg can close Pulse with audio still queued. Leave only
+                # silence in the 50 ms output buffer when playback ends.
+                afilter += ",apad=pad_dur=0.15"
             cmd.extend(["-i", clip_path])
             if afilter:
                 cmd.extend(["-filter:a", afilter])
-            cmd.extend(["-f", "pulse", "-device", SINK_NAME, "out"])
+            cmd.extend(["-f", "pulse", "-buffer_duration", "50", "-device", CLIP_SINK, "out"])
         elif backend == "pw-play":
-            cmd = ["pw-play", "--target", SINK_NAME, clip_path]
+            cmd = ["pw-play", "--target", CLIP_SINK, clip_path]
 
         try:
             self.player_process = subprocess.Popen(
@@ -1802,7 +1803,8 @@ class SoundpadApp(tk.Tk):
         sink_ok = SINK_NAME in sinks
         source_ok = SOURCE_NAME in sources
         mic_loop = self.router._find_mic_loop_module() if pactl_ok else None
-        monitor_loop = self.router._module_id_by_name("module-loopback", f"source={SINK_NAME}.monitor") if pactl_ok else None
+        clip_loop = self.router._clip_route_id(SINK_NAME) if pactl_ok else None
+        monitor_loop = self.router._clip_route_id("@DEFAULT_SINK@") if pactl_ok else None
 
         default_sink = ""
         default_source = ""
@@ -1830,6 +1832,7 @@ class SoundpadApp(tk.Tk):
             f"Virtual sink present ({SINK_NAME}): {sink_ok}\n"
             f"Virtual source present ({SOURCE_NAME}): {source_ok}\n"
             f"Mic loop module active: {bool(mic_loop)}\n"
+            f"Clips routed to virtual mic: {bool(clip_loop)}\n"
             f"Speaker monitor module active: {bool(monitor_loop)}\n"
             f"Default sink: {default_sink or 'unknown'}\n"
             f"Default source: {default_source or 'unknown'}\n"
@@ -1841,6 +1844,7 @@ class SoundpadApp(tk.Tk):
         self._save_clips()
         self.stop_playback()
         self.router.disconnect_input_source_from_soundpad()
+        self.router.unload_monitor()
         if self.global_hotkeys_active:
             self.global_hotkeys.stop()
             self.global_hotkeys_active = False
